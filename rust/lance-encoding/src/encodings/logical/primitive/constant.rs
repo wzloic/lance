@@ -116,6 +116,16 @@ struct ConstantBufferLayout {
     def: Option<Range<u64>>,
 }
 
+/// Maximum decoded scalar byte size retained in `metadata_cache` for a
+/// `ConstantLayout` page backed by an external `ValueBuffer`.
+///
+/// Inline constants (<= `INLINE_VALUE_MAX_BYTES`) and small multi-row external
+/// constants are cheap to keep in `metadata_cache` for repeated point lookups.
+/// Larger external buffers—such as single-row serialized FST dictionaries in
+/// `tokens.lance`—are data payloads rather than lightweight page metadata;
+/// retaining them duplicates them in RAM and evicts actual file/column metadata.
+pub(super) const MAX_CACHED_CONSTANT_SCALAR_BYTES: usize = 64 * 1024;
+
 #[derive(Debug)]
 pub struct ConstantPageScheduler {
     pub(super) structural_projection: Option<super::structure::StructuralProjection>,
@@ -124,6 +134,7 @@ pub struct ConstantPageScheduler {
     def_meaning: Arc<[DefinitionInterpretation]>,
     max_rep: u16,
     max_visible_def: u16,
+    num_rows: Option<u64>,
     layout: ConstantBufferLayout,
     repdef: Option<Arc<CachedConstantState>>,
 }
@@ -203,13 +214,48 @@ impl ConstantPageScheduler {
             def_meaning,
             max_rep,
             max_visible_def,
+            num_rows: None,
             layout,
             repdef: None,
         })
     }
+
+    /// Record the page's logical row count so cache admission can avoid
+    /// retaining read-once single-row external value buffers in `metadata_cache`.
+    pub(super) fn with_num_rows(mut self, num_rows: u64) -> Self {
+        self.num_rows = Some(num_rows);
+        self
+    }
 }
 
 impl crate::encodings::logical::primitive::StructuralPageScheduler for ConstantPageScheduler {
+    fn should_cache_page(&self) -> bool {
+        // Inline constants are tiny by construction (`<= INLINE_VALUE_MAX_BYTES`)
+        // and structural projections materialize a tiny placeholder rather than
+        // reading the external scalar buffer.
+        if self.structural_projection.is_some()
+            || matches!(self.scalar_source, ScalarSource::Inline(_))
+        {
+            return true;
+        }
+        // Single-row external value buffers (e.g. FST dictionaries in
+        // `tokens.lance`) are read-once payloads rather than reusable page
+        // metadata.
+        if self.num_rows.is_some_and(|rows| rows <= 1) {
+            return false;
+        }
+        if self.layout.scalar.as_ref().is_some_and(|range| {
+            range.end.saturating_sub(range.start) > MAX_CACHED_CONSTANT_SCALAR_BYTES as u64
+        }) {
+            return false;
+        }
+        if self.repdef.as_ref().is_some_and(|cached| {
+            cached.scalar.get_buffer_memory_size() > MAX_CACHED_CONSTANT_SCALAR_BYTES
+        }) {
+            return false;
+        }
+        true
+    }
     fn init_layout(&self) -> Result<PageInitialization> {
         // Order must match `init_from_buffers`' consumption: scalar, rep, def.
         Ok(PageInitialization::new([
@@ -1030,5 +1076,43 @@ mod tests {
         let array =
             arrow_array::make_array(decoded.data.into_arrow(DataType::Int32, true).unwrap());
         assert!(estimate.bytes >= array.get_buffer_memory_size() as u64);
+    }
+
+    #[rstest::rstest]
+    #[case::inline_single_row(true, 1, 4, true)]
+    #[case::inline_multi_row(true, 64, 4, true)]
+    #[case::external_single_row_small(false, 1, 256, false)]
+    #[case::external_single_row_large(false, 1, MAX_CACHED_CONSTANT_SCALAR_BYTES + 1024, false)]
+    #[case::external_multi_row_small(false, 64, 1024, true)]
+    #[case::external_multi_row_at_limit(false, 64, MAX_CACHED_CONSTANT_SCALAR_BYTES, true)]
+    #[case::external_multi_row_over_limit(false, 64, MAX_CACHED_CONSTANT_SCALAR_BYTES + 1, false)]
+    fn constant_page_cache_policy(
+        #[case] is_inline: bool,
+        #[case] num_rows: u64,
+        #[case] value_bytes: usize,
+        #[case] expected_cached: bool,
+    ) {
+        let (buffers, inline, data_type) = if is_inline {
+            (
+                Arc::from([]),
+                Some(Bytes::from(vec![0u8; value_bytes])),
+                DataType::Int32,
+            )
+        } else {
+            (
+                Arc::from([(0u64, value_bytes as u64)]),
+                None,
+                DataType::LargeBinary,
+            )
+        };
+        let scheduler = ConstantPageScheduler::try_new(
+            buffers,
+            inline,
+            data_type,
+            Arc::from([DefinitionInterpretation::AllValidItem]),
+        )
+        .unwrap()
+        .with_num_rows(num_rows);
+        assert_eq!(scheduler.should_cache_page(), expected_cached);
     }
 }

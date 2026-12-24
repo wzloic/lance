@@ -551,11 +551,12 @@ impl SharedColumnPages {
             .fetch_add(built_pages.len() as u64, Ordering::Relaxed);
         for (page, cached_size_bytes) in built_pages.into_iter().zip(page_cached_sizes) {
             let page_index = page.page_index;
+            let should_cache = cache_enabled && page.scheduler.should_cache_page();
             let deep_size_bytes = std::mem::size_of::<PageInfoAndScheduler>()
                 .saturating_add(page.scheduler.estimated_size_bytes())
                 .saturating_add(cached_size_bytes);
             let arc = Arc::new(page);
-            if cache_enabled && let Ok(page_index_u32) = u32::try_from(page_index) {
+            if should_cache && let Ok(page_index_u32) = u32::try_from(page_index) {
                 let cache_key = PooledPageSchedulerCacheKey {
                     column_index: self.column_index,
                     page_index: page_index_u32,
@@ -1088,7 +1089,8 @@ impl StructuralPrimitiveFieldScheduler {
                         constant_layout.inline_value.clone(),
                         target_field.data_type(),
                         def_meaning.into(),
-                    )?;
+                    )?
+                    .with_num_rows(page_info.num_rows);
                     scheduler.structural_projection =
                         list_read_mode.map(|mode| StructuralProjection {
                             mode,
@@ -1475,14 +1477,18 @@ async fn find_cache_misses_in_slice(
             target_data_type_tag: target_data_type_tag.clone(),
         };
         let page = &mut page_schedulers[page_idx];
-        let cached = load_cached_page(cache, &cache_key, page).await;
-        let can_prefetch = matches!(cached, Ok(None));
-        if let Ok(Some(cached)) = cached {
-            if let Some(sizes) = cached_sizes.as_deref_mut() {
-                sizes[page_idx] = cached.data.deep_size_of();
+        let can_prefetch = if page.scheduler.should_cache_page() {
+            let cached = load_cached_page(cache, &cache_key, page).await;
+            if let Ok(Some(cached)) = cached {
+                if let Some(sizes) = cached_sizes.as_deref_mut() {
+                    sizes[page_idx] = cached.data.deep_size_of();
+                }
+                continue;
             }
-            continue;
-        }
+            matches!(cached, Ok(None))
+        } else {
+            false
+        };
         let initialization = page.scheduler.init_layout()?;
         misses.push(PageCacheMiss {
             page_idx,
@@ -1552,8 +1558,13 @@ async fn initialize_cache_misses_in_slice(
         page_inits.push_back(async move {
             let cached = scheduler.init_from_buffers(page_buffers, io).await?;
             scheduler.try_load(&cached)?;
-            let cached_size = cached.deep_size_of();
-            cache_initialized_page(cache, cache_key, cached).await;
+            let cached_size = if scheduler.should_cache_page() {
+                let size = cached.deep_size_of();
+                cache_initialized_page(cache, cache_key, cached).await;
+                size
+            } else {
+                0
+            };
             Ok::<(usize, usize), Error>((page_idx, cached_size))
         });
     }

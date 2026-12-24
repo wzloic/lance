@@ -8610,6 +8610,142 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::single_row_small_binary(1, 1024, false)]
+    #[case::single_row_large_binary(1, 256 * 1024, false)]
+    #[case::multi_row_large_binary(16, 128 * 1024, false)]
+    #[case::multi_row_small_binary(16, 1024, true)]
+    #[tokio::test]
+    async fn test_constant_binary_page_cache_admission(
+        #[case] num_rows: usize,
+        #[case] payload_bytes: usize,
+        #[case] expected_cached: bool,
+    ) {
+        use arrow_array::LargeBinaryArray;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use futures::TryStreamExt;
+        use lance_core::cache::LanceCache;
+        use lance_core::datatypes::Schema as LanceSchema;
+
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        let payload = vec![0x5Au8; payload_bytes];
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "bin",
+            DataType::LargeBinary,
+            false,
+        )]));
+        let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let opts = EncodingOptions {
+            cache_bytes_per_column: 0,
+            max_page_bytes: 8 * 1024 * 1024,
+            keep_original_array: false,
+            buffer_alignment: 64,
+        };
+        let mut col_idx = ColumnIndexSequence::default();
+        let mut enc = create_test_field_encoder(
+            strategy.as_ref(),
+            &lance_schema.fields[0],
+            &mut col_idx,
+            &opts,
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, 64);
+        let values: Vec<&[u8]> = vec![payload.as_slice(); num_rows];
+        let arr = Arc::new(LargeBinaryArray::from(values));
+        enc.prepare_for_flush();
+        let tasks = enc
+            .maybe_encode(
+                arr,
+                &mut ext,
+                crate::repdef::RepDefBuilder::default(),
+                0,
+                num_rows as u64,
+            )
+            .unwrap();
+        let mut file_bytes = Vec::new();
+        let mut page_infos = Vec::new();
+        for task in tasks {
+            let page = task.await.unwrap();
+            let mut offsets = Vec::new();
+            for buf in page.data {
+                let pos = file_bytes.len() as u64;
+                let len = buf.len() as u64;
+                file_bytes.extend_from_slice(&buf);
+                offsets.push((pos, len));
+            }
+            page_infos.push(super::PageInfo {
+                num_rows: page.num_rows,
+                priority: page.row_number,
+                encoding: page.description,
+                buffer_offsets_and_sizes: Arc::from(offsets),
+            });
+        }
+        let column_infos = vec![Arc::new(super::ColumnInfo {
+            index: 0,
+            page_infos: Arc::from(page_infos),
+            buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+            encoding: crate::format::pb::ColumnEncoding {
+                column_encoding: Some(crate::format::pb::column_encoding::ColumnEncoding::Values(
+                    (),
+                )),
+            },
+        })];
+        let io: Arc<dyn crate::EncodingsIo> =
+            Arc::new(crate::BufferScheduler::new(bytes::Bytes::from(file_bytes)));
+
+        let cache = Arc::new(LanceCache::with_capacity(8 * 1024 * 1024));
+        let pool = super::PageSchedulerPool::new(cache.clone());
+        let sched = super::ReusableStructuralScheduler::try_new(
+            &lance_schema,
+            &[0],
+            &column_infos,
+            &super::DecoderConfig::default(),
+            &pool,
+        )
+        .unwrap();
+
+        let batches: Vec<RecordBatch> = sched
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..num_rows as u64]),
+                super::FilterExpression::no_filter(),
+                num_rows as u32,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), num_rows);
+        let decoded = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap();
+        assert_eq!(decoded.value(0), payload.as_slice());
+
+        if expected_cached {
+            assert_eq!(pool.live_page_count(), 1);
+            assert!(cache.size().await > 0);
+        } else {
+            assert_eq!(
+                pool.live_page_count(),
+                0,
+                "single-row or large external constant page must not stay pinned in PageSchedulerPool"
+            );
+            assert_eq!(
+                cache.size().await,
+                0,
+                "single-row or large external constant page must not enter metadata_cache"
+            );
+            assert_eq!(cache.size_bytes().await, 0);
+        }
+    }
+
     #[tokio::test]
     async fn test_page_scheduler_pool_no_cache_cycle_on_list_structure() {
         use arrow_array::{Int32Array, ListArray};

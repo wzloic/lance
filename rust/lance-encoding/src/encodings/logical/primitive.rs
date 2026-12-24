@@ -258,6 +258,16 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         true
     }
 
+    /// Whether this page's initialized state and scheduler instance should be
+    /// retained in the file metadata cache after the current read completes.
+    ///
+    /// Returning `false` skips both `PageDataCacheKey` and
+    /// `PooledPageSchedulerCacheKey` insertion so large or read-once payloads
+    /// decoded during initialization do not pollute `metadata_cache`.
+    fn should_cache_page(&self) -> bool {
+        true
+    }
+
     /// Describes the file byte ranges this page must read to initialize its
     /// metadata (chunk metadata, dictionary, repetition index, ...).
     ///
