@@ -516,6 +516,16 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// Open an existing file for retrieval
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>>;
 
+    /// Open an existing index file without reading from or populating the
+    /// store's shared file metadata cache.
+    ///
+    /// Intended for read-once index files (such as FTS `tokens.lance`) whose
+    /// decoded representation is cached separately in `index_cache`.
+    /// Implementations may still reuse manifest-provided file size hints.
+    async fn open_index_file_uncached(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file(name).await
+    }
+
     /// Open an existing file for retrieval, attributing both file-open metadata
     /// reads and subsequent reads on the returned reader to `stats`.
     ///

@@ -1696,7 +1696,7 @@ impl LanceIndexStore {
     }
 
     pub(super) async fn open_bitmap_postings(&self, name: &str) -> Result<OpenedIndexFile> {
-        self.open_index_file_inner(name, None, false).await
+        self.open_index_file_inner(name, None, false, true).await
     }
 
     pub(crate) fn might_have_file(&self, name: &str) -> bool {
@@ -1845,6 +1845,7 @@ impl LanceIndexStore {
         name: &str,
         open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
         bind_returned_reader: bool,
+        use_metadata_cache: bool,
     ) -> Result<OpenedIndexFile> {
         let path = self.index_file_path(name)?;
         // Use cached file size if available, otherwise unknown (requires HEAD call)
@@ -1883,7 +1884,8 @@ impl LanceIndexStore {
         // Fast path: the file's metadata was decoded by an earlier open of this
         // same (immutable) file. Build the reader from it directly so that no
         // footer/schema/column-metadata bytes are fetched again.
-        if self.payload_read_budget.is_none()
+        if use_metadata_cache
+            && self.payload_read_budget.is_none()
             && let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await
         {
             let reader_scheduler = if bind_returned_reader {
@@ -1910,10 +1912,13 @@ impl LanceIndexStore {
             open_file_scheduler
         };
 
+        let no_cache = (!use_metadata_cache).then(LanceCache::no_cache);
+        let reader_cache = no_cache.as_ref().unwrap_or(&self.metadata_cache);
+
         match versions::open_self_described_reader(
             open_file_scheduler,
             Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
+            reader_cache,
             options.clone(),
         )
         .await?
@@ -1929,13 +1934,13 @@ impl LanceIndexStore {
                 let reader = V1FileReader::try_new_self_described(
                     &self.storage,
                     &path,
-                    Some(&self.metadata_cache),
+                    use_metadata_cache.then_some(self.metadata_cache.as_ref()),
                 )
                 .await?;
                 Ok(OpenedIndexFile::Other(Arc::new(V1IndexReader(reader))))
             }
             OpenedFileReader::Current(reader) => {
-                if self.payload_read_budget.is_some() {
+                if !use_metadata_cache || self.payload_read_budget.is_some() {
                     return Ok(OpenedIndexFile::Current(Arc::new(
                         CurrentIndexReader::from_reader(reader, &self.storage),
                     )));
@@ -2063,7 +2068,13 @@ impl IndexStore for LanceIndexStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        self.open_index_file_inner(name, None, false)
+        self.open_index_file_inner(name, None, false, true)
+            .await
+            .map(OpenedIndexFile::into_reader)
+    }
+
+    async fn open_index_file_uncached(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file_inner(name, None, false, false)
             .await
             .map(OpenedIndexFile::into_reader)
     }
@@ -2073,7 +2084,7 @@ impl IndexStore for LanceIndexStore {
         name: &str,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
     ) -> Result<Arc<dyn IndexReader>> {
-        self.open_index_file_inner(name, Some(stats), true)
+        self.open_index_file_inner(name, Some(stats), true, true)
             .await
             .map(OpenedIndexFile::into_reader)
     }
@@ -2083,7 +2094,7 @@ impl IndexStore for LanceIndexStore {
         name: &str,
         open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
     ) -> Result<Arc<dyn IndexReader>> {
-        self.open_index_file_inner(name, Some(open_stats), false)
+        self.open_index_file_inner(name, Some(open_stats), false, true)
             .await
             .map(OpenedIndexFile::into_reader)
     }

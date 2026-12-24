@@ -82,7 +82,7 @@ pub async fn read_inverted_scan_summary(store: &dyn IndexStore) -> Result<Invert
             .or((document_count == 0).then_some(0));
         let rank = document_coordinate_rank(&arrow_schema::Schema::from(docs.schema()));
         let tokens = TokenSet::load(
-            store.open_index_file(&token_file_path(id)).await?,
+            store.open_index_file_uncached(&token_file_path(id)).await?,
             metadata.token_format,
         )
         .await?;
@@ -174,7 +174,7 @@ pub async fn read_inverted_term_frequencies(
     let metadata = read_scan_metadata(store).await?;
     let partitions = stream::iter(metadata.partitions.into_iter().map(|id| async move {
         let tokens = TokenSet::load(
-            store.open_index_file(&token_file_path(id)).await?,
+            store.open_index_file_uncached(&token_file_path(id)).await?,
             metadata.token_format,
         )
         .await?;
@@ -282,7 +282,7 @@ pub async fn visit_inverted_term_frequencies(
             .checked_mul(size_of::<u32>())
             .ok_or_else(|| Error::index("FTS posting length table exceeds address space"))?;
         reservation.try_grow(length_bytes)?;
-        let reader = store.open_index_file(&token_file_path(id)).await?;
+        let reader = store.open_index_file_uncached(&token_file_path(id)).await?;
         // Modern dictionaries expose the logical payload size before decoding.
         // Older encodings can only advertise their on-disk size as an estimate.
         let estimated = if meta.token_format == TokenSetFormat::Fst && reader.num_rows() == 1 {
