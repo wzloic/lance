@@ -5,18 +5,49 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::hash::BuildHasher;
 
+use arrow::buffer::{Buffer, OffsetBuffer};
+use arrow_array::LargeBinaryArray;
 use hashbrown::{DefaultHashBuilder, HashTable, hash_table::Entry};
 use tokio::sync::oneshot;
 
 use super::*;
 use crate::scalar::lance_format::index_payload_budget;
 
+/// Maximum allocator/alignment slack allowed when zero-copy sharing an Arrow
+/// `LargeBinaryArray` value buffer inside [`TokenMap::Fst`].
+///
+/// Arrow allocates buffers with 64-byte alignment (and occasional small padding),
+/// so a one-row FST batch has negligible slack. Larger excess capacity indicates
+/// an over-allocated or sliced backing buffer that should not be pinned in
+/// `index_cache`.
+const MAX_SHARED_FST_BUFFER_SLACK_BYTES: usize = 4096;
+
+/// Shared immutable byte buffer backing a loaded [`fst::Map`].
+///
+/// Wraps Arrow's refcounted [`Buffer`] so `fst::Map` can share one-row Arrow
+/// FST value buffers and `bytes::Bytes` payloads zero-copy with O(1) clones,
+/// while supplying the `AsRef<[u8]>` impl required by `fst`.
+#[derive(Debug, Clone)]
+pub struct FstBytes(Buffer);
+
+impl FstBytes {
+    fn into_buffer(self) -> Buffer {
+        self.0
+    }
+}
+
+impl AsRef<[u8]> for FstBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 // at indexing, we use HashMap because we need it to be mutable,
 // at searching, we use fst::Map because it's more efficient
 #[derive(Debug, Clone)]
 pub enum TokenMap {
     HashMap(HashMap<String, u32>),
-    Fst(fst::Map<Vec<u8>>),
+    Fst(fst::Map<FstBytes>),
 }
 
 impl Default for TokenMap {
@@ -210,10 +241,14 @@ impl TokenSet {
             TokenMap::Fst(map) => map,
             TokenMap::HashMap(map) => Self::build_fst_from_map(map)?,
         };
-        fst_token_batch(fst_map, self.next_id, self.total_length)
+        fst_token_batch(
+            fst_map.into_fst().into_inner().into_buffer(),
+            self.next_id,
+            self.total_length,
+        )
     }
 
-    fn build_fst_from_map(map: HashMap<String, u32>) -> Result<fst::Map<Vec<u8>>> {
+    fn build_fst_from_map(map: HashMap<String, u32>) -> Result<fst::Map<FstBytes>> {
         let mut entries: Vec<_> = map.into_iter().collect();
         entries.sort_unstable_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
         let mut builder = fst::MapBuilder::memory();
@@ -222,7 +257,12 @@ impl TokenSet {
                 .insert(&token, token_id as u64)
                 .map_err(|e| Error::index(format!("failed to insert token {}: {}", token, e)))?;
         }
-        Ok(builder.into_map())
+        let bytes = Buffer::from_vec(
+            builder
+                .into_inner()
+                .map_err(|e| Error::index(format!("failed to finalize FST dictionary: {e}")))?,
+        );
+        Self::parse_fst_buffer(bytes)
     }
 
     pub async fn load(reader: Arc<dyn IndexReader>, format: TokenSetFormat) -> Result<Self> {
@@ -317,7 +357,12 @@ impl TokenSet {
                 })?;
             }
 
-            Ok::<_, Error>((tokens.into_map(), next_id, total_length))
+            let fst_bytes =
+                Buffer::from_vec(tokens.into_inner().map_err(|e| {
+                    Error::index(format!("failed to finalize FST dictionary: {e}"))
+                })?);
+            let fst_map = Self::parse_fst_buffer(fst_bytes)?;
+            Ok::<_, Error>((fst_map, next_id, total_length))
         })
         .await
         .map_err(|err| Error::execution(format!("failed to spawn blocking task: {}", err)))??;
@@ -353,19 +398,36 @@ impl TokenSet {
         {
             let reservation = reserve_fst(value.len())?;
             let slices = value.read_slices(&[0..value.len()]).await?;
-            let [payload] = slices.as_slice() else {
-                return Err(Error::internal("expected one FST dictionary payload"));
-            };
-            (Self::parse_fst(payload)?, reservation)
+            let [payload] = <[bytes::Bytes; 1]>::try_from(slices)
+                .map_err(|_| Error::internal("expected one FST dictionary payload"))?;
+            (Self::parse_fst_buffer(Buffer::from(payload))?, reservation)
         } else {
             // The stock writer can store one FST as a constant binary page.
             // The scoped reader admits supported flat binary codecs before decoding.
             let batch = reader
                 .read_range(0..1, Some(&[TOKEN_FST_BYTES_COL]))
                 .await?;
-            let payload = batch[TOKEN_FST_BYTES_COL].as_binary::<i64>().value(0);
-            let reservation = reserve_fst(payload.len() as u64)?;
-            (Self::parse_fst(payload)?, reservation)
+            if batch.num_rows() == 0 {
+                return Err(Error::index("token set batch is empty".to_owned()));
+            }
+            let fst_col = batch
+                .column_by_name(TOKEN_FST_BYTES_COL)
+                .ok_or_else(|| {
+                    Error::index(format!("missing column {TOKEN_FST_BYTES_COL} in token set"))
+                })?
+                .as_binary_opt::<i64>()
+                .ok_or_else(|| {
+                    Error::index(format!("column {TOKEN_FST_BYTES_COL} is not LargeBinary"))
+                })?;
+            let len = usize::try_from(fst_col.value_length(0)).map_err(|_| {
+                Error::index(format!(
+                    "FST byte length {} overflows usize",
+                    fst_col.value_length(0)
+                ))
+            })?;
+            let reservation = reserve_fst(len as u64)?;
+            let buffer = extract_fst_buffer(fst_col, 0)?;
+            (Self::parse_fst_buffer(buffer)?, reservation)
         };
         let next_id = map.len() as u32;
         Ok(Self {
@@ -378,14 +440,21 @@ impl TokenSet {
         })
     }
 
-    fn parse_fst(bytes: &[u8]) -> Result<fst::Map<Vec<u8>>> {
-        fst::Map::new(bytes.to_vec())
+    fn parse_fst_buffer(bytes: Buffer) -> Result<fst::Map<FstBytes>> {
+        fst::Map::new(FstBytes(bytes))
             .map_err(|error| Error::index(format!("failed to load fst tokens: {error}")))
     }
 
     fn decode_total_length(batch: &RecordBatch) -> Result<usize> {
-        let length = batch[TOKEN_TOTAL_LENGTH_COL]
-            .as_primitive::<datatypes::UInt64Type>()
+        let length = batch
+            .column_by_name(TOKEN_TOTAL_LENGTH_COL)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "missing column {TOKEN_TOTAL_LENGTH_COL} in token set"
+                ))
+            })?
+            .as_primitive_opt::<datatypes::UInt64Type>()
+            .ok_or_else(|| Error::index(format!("column {TOKEN_TOTAL_LENGTH_COL} is not UInt64")))?
             .values()
             .first()
             .copied()
@@ -399,8 +468,17 @@ impl TokenSet {
             return Err(Error::index("token set batch is empty".to_owned()));
         }
 
-        let fst_col = batch[TOKEN_FST_BYTES_COL].as_binary::<i64>();
-        let map = Self::parse_fst(fst_col.value(0))?;
+        let fst_col = batch
+            .column_by_name(TOKEN_FST_BYTES_COL)
+            .ok_or_else(|| {
+                Error::index(format!("missing column {TOKEN_FST_BYTES_COL} in token set"))
+            })?
+            .as_binary_opt::<i64>()
+            .ok_or_else(|| {
+                Error::index(format!("column {TOKEN_FST_BYTES_COL} is not LargeBinary"))
+            })?;
+        let buffer = extract_fst_buffer(fst_col, 0)?;
+        let map = Self::parse_fst_buffer(buffer)?;
 
         // Token ids are dense `[0, len)`, so `next_id` must equal the token count. Recompute
         // it instead of trusting the persisted value, which writers before #7115 could leave
@@ -451,7 +529,7 @@ impl TokenSet {
 
         struct Walk<'a> {
             lookup: usize,
-            fst: &'a fst::raw::Fst<Vec<u8>>,
+            fst: &'a fst::raw::Fst<FstBytes>,
             key: &'a [u8],
             depth: usize,
             addr: fst::raw::CompiledAddr,
@@ -580,16 +658,59 @@ fn arrow_token_batch(
     Ok(batch)
 }
 
-fn fst_token_batch(
-    fst_map: fst::Map<Vec<u8>>,
-    next_id: u32,
-    total_length: usize,
-) -> Result<RecordBatch> {
-    let bytes = fst_map.into_fst().into_inner();
+/// Extract the FST payload buffer for `row`, sharing the Arrow value buffer
+/// zero-copy when it tightly backs that single row.
+///
+/// Falls back to copying `start..end` when the value buffer holds additional
+/// rows (e.g. a sliced multi-row batch) or has excess spare capacity above
+/// [`MAX_SHARED_FST_BUFFER_SLACK_BYTES`], preventing unrelated or over-allocated
+/// memory from being pinned inside `index_cache`.
+fn extract_fst_buffer(fst_col: &LargeBinaryArray, row: usize) -> Result<Buffer> {
+    if row >= fst_col.len() {
+        return Err(Error::index(format!(
+            "FST token row {row} out of bounds for {} rows",
+            fst_col.len()
+        )));
+    }
+    if fst_col.is_null(row) {
+        return Err(Error::index(format!("FST token row {row} is null")));
+    }
+    let offsets = fst_col.offsets();
+    let start = usize::try_from(offsets[row]).map_err(|_| {
+        Error::index(format!(
+            "FST byte start offset {} overflows usize",
+            offsets[row]
+        ))
+    })?;
+    let end = usize::try_from(offsets[row + 1]).map_err(|_| {
+        Error::index(format!(
+            "FST byte end offset {} overflows usize",
+            offsets[row + 1]
+        ))
+    })?;
+    let len = end
+        .checked_sub(start)
+        .ok_or_else(|| Error::index(format!("invalid FST byte offsets {start}..{end}")))?;
+    let values = fst_col.values();
+    if end > values.len() {
+        return Err(Error::index(format!(
+            "FST byte offsets {start}..{end} exceed value buffer length {}",
+            values.len()
+        )));
+    }
+    if start == 0
+        && end == values.len()
+        && values.capacity().saturating_sub(len) <= MAX_SHARED_FST_BUFFER_SLACK_BYTES
+    {
+        Ok(values.clone())
+    } else {
+        Ok(Buffer::from_slice_ref(&values.as_slice()[start..end]))
+    }
+}
 
-    let mut fst_builder = LargeBinaryBuilder::with_capacity(1, bytes.len());
-    fst_builder.append_value(bytes);
-    let fst_col = fst_builder.finish();
+fn fst_token_batch(bytes: Buffer, next_id: u32, total_length: usize) -> Result<RecordBatch> {
+    let fst_col =
+        LargeBinaryArray::try_new(OffsetBuffer::from_lengths([bytes.len()]), bytes, None)?;
 
     let mut next_id_builder = UInt32Builder::with_capacity(1);
     next_id_builder.append_value(next_id);
@@ -794,7 +915,10 @@ impl TokenDictionary {
                         Error::index(format!("failed to insert token {}: {}", token, e))
                     })?;
                 }
-                fst_token_batch(builder.into_map(), self.len() as u32, self.bytes.len())
+                let bytes = Buffer::from_vec(builder.into_inner().map_err(|e| {
+                    Error::index(format!("failed to finalize FST dictionary: {e}"))
+                })?);
+                fst_token_batch(bytes, self.len() as u32, self.bytes.len())
             }
         }
     }
@@ -1179,6 +1303,7 @@ mod tests {
                 .map(|(token_id, term)| (*term, token_id as u64)),
         )
         .unwrap();
+        let map = fst::Map::new(FstBytes(Buffer::from_vec(map.into_fst().into_inner()))).unwrap();
         TokenSet {
             tokens: TokenBacking::Owned(TokenMap::Fst(map)),
             next_id: terms.len() as u32,
@@ -1225,5 +1350,201 @@ mod tests {
             prefetch_fst_node(empty, addr);
             prefetch_fst_node(&buf, addr);
         }
+    }
+
+    #[test]
+    fn decode_fst_batch_shares_arrow_buffer_zero_copy() {
+        let mut dictionary = TokenSet::default();
+        dictionary.add("alpha".to_owned());
+        dictionary.add("beta".to_owned());
+        dictionary.add("gamma".to_owned());
+        let built = dictionary.to_batch(TokenSetFormat::Fst).unwrap();
+        let fst_bytes = built[TOKEN_FST_BYTES_COL].as_binary::<i64>().value(0);
+        // `fst::MapBuilder::memory()` pre-allocates 10 KiB; pack into a tight
+        // one-row Arrow buffer matching how Lance reads `tokens.lance`.
+        let tight_col = LargeBinaryArray::from(vec![fst_bytes]);
+        let orig_ptr = tight_col.values().as_ptr();
+        let batch = RecordBatch::try_new(
+            built.schema(),
+            vec![
+                Arc::new(tight_col) as ArrayRef,
+                built.column(1).clone(),
+                built.column(2).clone(),
+            ],
+        )
+        .unwrap();
+
+        let decoded = TokenSet::decode_fst_batch(batch).unwrap();
+        let TokenMap::Fst(map) = decoded.token_map() else {
+            panic!("expected FST token map");
+        };
+        assert_eq!(
+            map.as_fst().as_bytes().as_ptr(),
+            orig_ptr,
+            "decode_fst_batch should zero-copy share the one-row Arrow value buffer"
+        );
+
+        let cloned = decoded.clone();
+        let TokenMap::Fst(cloned_map) = cloned.token_map() else {
+            panic!("expected FST token map");
+        };
+        assert_eq!(
+            cloned_map.as_fst().as_bytes().as_ptr(),
+            orig_ptr,
+            "cloning TokenSet should refcount-share the underlying FST buffer"
+        );
+        assert_eq!(cloned.get("gamma"), Some(2));
+
+        let round_trip = cloned.to_batch(TokenSetFormat::Fst).unwrap();
+        assert_eq!(
+            round_trip[TOKEN_FST_BYTES_COL]
+                .as_binary::<i64>()
+                .values()
+                .as_ptr(),
+            orig_ptr,
+            "to_batch(Fst) should zero-copy reuse the FST buffer"
+        );
+    }
+
+    #[rstest]
+    #[case::v2_0_default(ConcreteFileVersion::V2_0, false)]
+    #[case::v2_1_default(ConcreteFileVersion::V2_1, false)]
+    #[case::v2_1_miniblock(ConcreteFileVersion::V2_1, true)]
+    #[tokio::test]
+    async fn decode_fst_batch_shares_buffer_from_lance_file(
+        #[case] version: ConcreteFileVersion,
+        #[case] miniblock: bool,
+    ) {
+        let dir = TempObjDir::default();
+        let store = LanceIndexStore::with_format_version(
+            Storage::local().into(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            version,
+        );
+        let mut dictionary = TokenSet::default();
+        for i in 0..256 {
+            dictionary.add(format!("token_{i:04}"));
+        }
+        let mut batch = dictionary.to_batch(TokenSetFormat::Fst).unwrap();
+        if miniblock {
+            let fields = batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| {
+                    let field = field.as_ref().clone();
+                    if field.name() == TOKEN_FST_BYTES_COL {
+                        field.with_metadata(HashMap::from([(
+                            STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                            STRUCTURAL_ENCODING_MINIBLOCK.to_owned(),
+                        )]))
+                    } else {
+                        field
+                    }
+                })
+                .collect::<Vec<_>>();
+            batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
+                .unwrap();
+        }
+        let mut writer = store
+            .new_index_file("tokens.lance", batch.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(batch).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let reader = store.open_index_file("tokens.lance").await.unwrap();
+        let read_batch = reader.read_range(0..reader.num_rows(), None).await.unwrap();
+        let orig_ptr = read_batch[TOKEN_FST_BYTES_COL]
+            .as_binary::<i64>()
+            .values()
+            .as_ptr();
+        let decoded = TokenSet::decode_fst_batch(read_batch).unwrap();
+        let TokenMap::Fst(map) = decoded.token_map() else {
+            panic!("expected FST token map");
+        };
+        assert_eq!(
+            map.as_fst().as_bytes().as_ptr(),
+            orig_ptr,
+            "decoding a real tokens.lance file should share the Arrow value buffer zero-copy"
+        );
+        assert_eq!(decoded.get("token_0042"), Some(42));
+    }
+
+    #[test]
+    fn decode_fst_batch_copies_when_sliced_from_multi_row_batch() {
+        let mut dictionary = TokenSet::default();
+        dictionary.add("alpha".to_owned());
+        dictionary.add("beta".to_owned());
+        let single = dictionary.to_batch(TokenSetFormat::Fst).unwrap();
+        let fst_bytes = single[TOKEN_FST_BYTES_COL].as_binary::<i64>().value(0);
+        let padding = vec![0xABu8; 16 * 1024];
+
+        let fst_col = LargeBinaryArray::from(vec![fst_bytes, padding.as_slice()]);
+        let multi_ptr = fst_col.values().as_ptr();
+        let multi_batch = RecordBatch::try_new(
+            single.schema(),
+            vec![
+                Arc::new(fst_col) as ArrayRef,
+                Arc::new(arrow_array::UInt32Array::from(vec![2, 0])) as ArrayRef,
+                Arc::new(arrow_array::UInt64Array::from(vec![9, 0])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let sliced = multi_batch.slice(0, 1);
+        let decoded = TokenSet::decode_fst_batch(sliced).unwrap();
+        let TokenMap::Fst(map) = decoded.token_map() else {
+            panic!("expected FST token map");
+        };
+        assert_ne!(
+            map.as_fst().as_bytes().as_ptr(),
+            multi_ptr,
+            "sliced multi-row batch must copy only the FST slice instead of pinning unrelated rows"
+        );
+        assert_eq!(decoded.get("alpha"), Some(0));
+        assert_eq!(decoded.get("beta"), Some(1));
+    }
+
+    #[test]
+    fn decode_fst_batch_copies_when_backing_buffer_has_excess_capacity() {
+        let mut dictionary = TokenSet::default();
+        dictionary.add("alpha".to_owned());
+        let single = dictionary.to_batch(TokenSetFormat::Fst).unwrap();
+        let fst_bytes = single[TOKEN_FST_BYTES_COL].as_binary::<i64>().value(0);
+
+        let mut oversized = arrow::buffer::MutableBuffer::with_capacity(
+            fst_bytes.len() + MAX_SHARED_FST_BUFFER_SLACK_BYTES + 16 * 1024,
+        );
+        oversized.extend_from_slice(fst_bytes);
+        let oversized_buf = Buffer::from(oversized);
+        let oversized_ptr = oversized_buf.as_ptr();
+        let fst_col = LargeBinaryArray::try_new(
+            OffsetBuffer::from_lengths([fst_bytes.len()]),
+            oversized_buf,
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            single.schema(),
+            vec![
+                Arc::new(fst_col) as ArrayRef,
+                single.column(1).clone(),
+                single.column(2).clone(),
+            ],
+        )
+        .unwrap();
+
+        let decoded = TokenSet::decode_fst_batch(batch).unwrap();
+        let TokenMap::Fst(map) = decoded.token_map() else {
+            panic!("expected FST token map");
+        };
+        assert_ne!(
+            map.as_fst().as_bytes().as_ptr(),
+            oversized_ptr,
+            "over-allocated buffer must copy to avoid pinning excess capacity"
+        );
+        assert_eq!(decoded.get("alpha"), Some(0));
     }
 }
