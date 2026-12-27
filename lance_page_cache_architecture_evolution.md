@@ -421,3 +421,83 @@ flowchart LR
 | **v2（`FileReader` 存 `Arc` 数组）** | 是 | 数组下标 O(1) | **否（会 OOM）** | 1 MiB + 500 B | 1 MiB（驱逐无效） |
 | **v3（现状：`Weak` + `PooledKey`）** | 是 | `Weak::upgrade` ×1 O(1) | 是 | 1 MiB + 500 B | **2 MiB + 500 B（2× 双计）** |
 | **v4（P0 方案：双 `Weak` + `PinnedPages`）** | 是 | `Weak::upgrade` ×2 O(1) | 是 | 1 MiB + 500 B | **1 MiB + 500 B（精确 1×）** |
+
+
+先把 Rust 的 `Arc` / `Weak` 讲透，再用一个具体数据（读 `part_0_tokens.lance` 第 0 页，4 MB）按每一步的引用计数走一遍，就完全明白了。
+
+---
+
+### 一、先懂两个 Rust 基础概念：`Arc`（强引用）和 `Weak`（弱引用）
+
+Rust 没有 Java/Go 那种垃圾回收器（GC），它靠**引用计数**决定一块堆内存什么时候释放：
+
+1. **`Arc<T>`（强引用）**
+   - 多个地方可以共享同一份堆内存 `T`，内部维护一个计数器 **`strong_count`（强引用数）**。
+   - `arc.clone()`：**不拷贝数据**，只是多一个指针，`strong_count += 1`。
+   - 一个 `Arc` 离开作用域被销毁（`drop`）：`strong_count -= 1`。
+   - **铁律**：只要 `strong_count > 0`，数据就**死活不释放**；一旦 **`strong_count == 0`**，堆内存**立刻释放**。
+
+2. **`Weak<T>`（弱引用）**
+   - 通过 `Arc::downgrade(&arc)` 生成，指向同一份数据，但**不增加 `strong_count`**。
+   - 也就是说，`Weak` **保不住数据的命**——只要所有 `Arc` 都没了（`strong_count == 0`），就算还有 100 个 `Weak` 指着它，数据依然立刻释放。
+   - `Weak` 不能直接读数据，必须先调用 **`weak.upgrade()`**：
+     - 如果此时还有 `Arc` 活着（`strong_count > 0`）→ 返回 **`Some(Arc<T>)`**（临时借你一个强引用，用完自动减 1）；
+     - 如果所有 `Arc` 都没了（`strong_count == 0`）→ 返回 **`None`**（告诉你数据已经释放了）。
+
+---
+
+### 二、用具体数据走一遍两个 Key 的全过程
+
+假设我们在读 FTS 索引的 **`part_0_tokens.lance`**（第 0 列 `_token_fst_bytes`，第 0 页，数据大小 **4 MB**）。
+
+过程中内存里会产生两个对象：
+- **对象 X（`CachedPageData`）**：解码出来的 4 MB FST 字节数组（占堆内存 **4 MB**）。
+- **对象 Y（`PageInfoAndScheduler`）**：第 0 页的调度器对象（自身壳子仅 **200 B**，目前内部还存着一个强引用 `Arc(X)`）。
+
+#### 步骤 1：`FileReader #1` 第 1 次读第 0 页（冷读）
+1. 查 `metadata_cache` 里的 `PageDataCacheKey(col=0, page=0)` → **未命中**。
+2. 从磁盘读 4 MB 并解码生成 **对象 X**（`X.strong_count = 1`）。
+3. 写入 `metadata_cache` **第 1 条记录**：
+   - Key：`PageDataCacheKey(col=0, page=0)`
+   - Value：`Arc(X)` → `X.strong_count` 变成 **2**（当前函数 1 个 + cache 里 1 个）
+   - **`metadata_cache` 记账：`+4 MB`**
+4. 构造 **对象 Y**（`PageInfoAndScheduler`），把 `Arc(X)` 存进对象 Y 内部：
+   - `Y.strong_count = 1`，`X.strong_count` 变成 **3**。
+5. 写入 `metadata_cache` **第 2 条记录**：
+   - Key：`PooledPageSchedulerCacheKey(col=0, page=0, ...)`
+   - Value：`Arc(Y)` → `Y.strong_count` 变成 **2**
+   - **`metadata_cache` 记账：`+4 MB + 200 B`**（代码把 X 的 4 MB 又算在了 Y 的重量里！）
+6. `FileReader #1` 在自己内部的数组 `pages[0]` 中存入 **`Weak(Y)`**（弱引用，不增加 `Y.strong_count`）。
+7. 本次读取结束，函数里的临时变量释放，空闲时状态变成：
+   - `X.strong_count = 2`（`PageDataCacheKey` 拿 1 个 + 对象 Y 内部拿 1 个）→ **堆上实际只有 1 份 4 MB**。
+   - `Y.strong_count = 1`（**全程序只有 `PooledPageSchedulerCacheKey` 拿着这 1 个强引用**）。
+   - `FileReader #1.pages[0]` 拿着 `Weak(Y)`。
+   - **`metadata_cache` 总记账 = `4 MB + 4 MB + 200 B = 8 MB`**（实际只用了 4 MB，这就是 2× 双倍计重）。
+
+#### 步骤 2：`FileReader #1` 第 2 次读第 0 页（看 `PooledPageSchedulerCacheKey` 的作用）
+- `FileReader #1` 不查 `metadata_cache`，直接对数组调 `self.pages[0].upgrade()`：
+  - 因为 `PooledPageSchedulerCacheKey` 拿着 `Arc(Y)`（`Y.strong_count = 1 > 0`），所以 `upgrade()` 立刻返回 **`Some(Arc(Y))`**！
+  - 直接用对象 Y 执行调度，省去了查 `metadata_cache` 和重新创建调度器的开销。
+- **反过来看**：如果步骤 1 没把 `Arc(Y)` 放进 `PooledPageSchedulerCacheKey`，那么步骤 1 结束时 `Y.strong_count` 直接归 `0`，对象 Y 当场就被释放了，步骤 2 的 `pages[0].upgrade()` 就永远只能拿到 `None`。
+
+#### 步骤 3：`metadata_cache` 满了，LRU 淘汰了 `PooledPageSchedulerCacheKey`
+- `metadata_cache` 删掉 `PooledPageSchedulerCacheKey` → 丢掉 `Arc(Y)` → `Y.strong_count` 从 1 降到 **0** → **对象 Y 立刻释放**（如果当年直接把 `Arc(Y)` 存在 `FileReader #1` 自己身上，这里就永远释放不掉，会 OOM）。
+- 下次 `FileReader #1` 再调 `pages[0].upgrade()` → 返回 **`None`** → 转而去查 `PageDataCacheKey(col=0, page=0)`，如果 4 MB 对象 X 还在缓存里，就不用重读磁盘，直接重新拼一个对象 Y。
+
+#### 步骤 4：`FileReader #1` 关掉了，新开 `FileReader #2` 读第 0 页（看 `PageDataCacheKey` 的作用）
+- `FileReader #2` 是新对象，它的 `pages[0]` 是空的，拿不到 `Weak(Y)`。
+- 它直接查 **`PageDataCacheKey(col=0, page=0)`** → **命中！** 直接拿回 `Arc(X)`（4 MB），**不用重新读磁盘和解码**。
+
+---
+
+### 三、现在再看 P0 改造，一秒就能明白
+
+- **为什么不能直接把步骤 1.5 的 `+4 MB` 记账删掉？**
+  - 如果只删记账不改引用，当 `metadata_cache` 先淘汰 `PageDataCacheKey` 时，`X.strong_count` 从 2 降到 **1**（因为对象 Y 内部还拿着 1 个 `Arc(X)`）→ `X.strong_count != 0`，**4 MB 物理内存根本没释放**，但缓存记账却减了 4 MB，导致真实内存失控。
+- **P0 怎么改（把对象 Y 内部改为存 `Weak(X)`）**：
+  - 空闲时 `X.strong_count = 1`（**只有 `PageDataCacheKey` 拿强引用**），所以：
+    - `PageDataCacheKey` 记账 **4 MB**；
+    - `PooledPageSchedulerCacheKey` 只记账 **200 B**；
+    - 总记账 = **4 MB + 200 B**（1×，精确了！）。
+  - 热读时：`pages[0].upgrade()` 拿到 `Arc(Y)`，再对 Y 里的 `Weak(X).upgrade()` 拿到 `Arc(X)`，一起放进本次读取的 `PinnedPages`（保证这次读完之前 `X.strong_count >= 1`，不会被中途释放；读完 drop `PinnedPages`）。
+  - 淘汰时：一旦 `PageDataCacheKey` 被缓存淘汰，`X.strong_count` 立刻从 1 降到 **0** → **4 MB 物理内存立刻释放**；下次读时 `Weak(X).upgrade()` 返回 `None`，自动重新加载。
