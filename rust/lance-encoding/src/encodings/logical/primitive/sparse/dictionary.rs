@@ -136,7 +136,7 @@ pub(super) struct IndexedScheduler {
     slots: u64,
     num_items: u64,
     items: FullZipScheduler,
-    state: Option<Arc<CachedDictionary>>,
+    state: Option<std::sync::Weak<CachedDictionary>>,
     cache: Option<(WeakLanceCache, Option<usize>)>,
 }
 impl std::fmt::Debug for IndexedScheduler {
@@ -306,7 +306,7 @@ impl StructuralPageScheduler for IndexedScheduler {
             .downcast::<CachedDictionary>()
             .map_err(|_| Error::invalid_input("Invalid indexed dictionary cache"))?;
         self.items.try_load(&state.items)?;
-        self.state = Some(state);
+        self.state = Some(Arc::downgrade(&state));
         Ok(())
     }
     fn schedule_ranges(
@@ -317,6 +317,7 @@ impl StructuralPageScheduler for IndexedScheduler {
         let state = self
             .state
             .as_ref()
+            .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| Error::internal("Dictionary is not initialized"))?;
         let count = validate_slice_ranges(ranges, self.slots, "dictionary slots")?;
         if count == 0 {

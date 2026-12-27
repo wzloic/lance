@@ -226,6 +226,7 @@ impl DecodePageTask for BlobDescriptionDecodePageTask {
     }
 }
 
+#[derive(Debug)]
 struct BlobCacheableState {
     positions: Arc<UInt64Array>,
     sizes: Arc<UInt64Array>,
@@ -251,8 +252,7 @@ pub(super) struct BlobPageScheduler {
     row_number: u64,
     num_rows: u64,
     def_meaning: Arc<[DefinitionInterpretation]>,
-    positions: Option<Arc<UInt64Array>>,
-    sizes: Option<Arc<UInt64Array>>,
+    state: Option<std::sync::Weak<BlobCacheableState>>,
 }
 
 impl BlobPageScheduler {
@@ -268,8 +268,7 @@ impl BlobPageScheduler {
             omit_values: false,
             num_rows,
             def_meaning,
-            positions: None,
-            sizes: None,
+            state: None,
         }
     }
 
@@ -365,8 +364,7 @@ impl StructuralPageScheduler for BlobPageScheduler {
             .map_err(|_| {
                 Error::invalid_input_source("Cached blob page data has an unexpected type".into())
             })?;
-        self.positions = Some(blob_state.positions.clone());
-        self.sizes = Some(blob_state.sizes.clone());
+        self.state = Some(Arc::downgrade(&blob_state));
         Ok(())
     }
 
@@ -381,8 +379,15 @@ impl StructuralPageScheduler for BlobPageScheduler {
     ) -> Result<Vec<PageLoadTask>> {
         let num_rows: u64 = ranges.iter().map(|r| r.end - r.start).sum();
 
-        let positions = self.positions.as_ref().expect_ok()?;
-        let sizes = self.sizes.as_ref().expect_ok()?;
+        let state = self
+            .state
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| {
+                Error::internal("Blob page was scheduled before its cached state was pinned")
+            })?;
+        let positions = &state.positions;
+        let sizes = &state.sizes;
 
         let mut page_load_tasks = Vec::new();
         let mut bytes_so_far = 0;

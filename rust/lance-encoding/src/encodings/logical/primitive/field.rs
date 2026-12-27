@@ -197,11 +197,19 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
     }
 }
 
+type PinnedPageData = Arc<dyn Any + Send + Sync>;
+
 #[derive(Debug)]
 struct PageInfoAndScheduler {
     page_index: usize,
     row_range: Range<u64>,
     scheduler: Box<dyn StructuralPageScheduler>,
+    /// Weak reference to the page's initialized `CachedPageData`, when present.
+    /// Strong ownership lives in `PageDataCacheKey` (while idle) and in
+    /// `PinnedPages` / `StructuralPrimitiveFieldScheduler::retained_page_data`
+    /// (during an active read), so `CachedPageScheduler` never double-counts or
+    /// pins evicted page data.
+    cached_data: Option<Weak<dyn Any + Send + Sync>>,
 }
 
 enum PageRef<'a> {
@@ -228,8 +236,12 @@ struct CachedPageScheduler {
 }
 
 impl DeepSizeOf for CachedPageScheduler {
-    fn deep_size_of_children(&self, _context: &mut lance_core::cache::Context) -> usize {
-        self.deep_size_bytes
+    fn deep_size_of_children(&self, context: &mut lance_core::cache::Context) -> usize {
+        if context.mark_seen(Arc::as_ptr(&self.page) as usize) {
+            self.deep_size_bytes
+        } else {
+            0
+        }
     }
 }
 
@@ -373,19 +385,30 @@ impl SharedColumnPages {
         start..self.page_row_ends[page_index]
     }
 
-    fn upgrade_page(&self, page_index: usize) -> Option<Arc<PageInfoAndScheduler>> {
-        self.pages
+    fn upgrade_page_and_data(
+        &self,
+        page_index: usize,
+    ) -> Option<(Arc<PageInfoAndScheduler>, Option<PinnedPageData>)> {
+        let page = self
+            .pages
             .get(page_index)
-            .and_then(|slot| slot.read().unwrap().upgrade())
+            .and_then(|slot| slot.read().unwrap().upgrade())?;
+        let data = match &page.cached_data {
+            Some(weak_data) => Some(weak_data.upgrade()?),
+            None => None,
+        };
+        Some((page, data))
     }
 
     fn built_page(&self, page_index: usize) -> Result<Arc<PageInfoAndScheduler>> {
-        self.upgrade_page(page_index).ok_or_else(|| {
-            Error::internal(format!(
-                "Page {page_index} of column {} was scheduled but not initialized; the scheduled ranges must be covered by the ranges passed to initialize",
-                self.column_index
-            ))
-        })
+        self.upgrade_page_and_data(page_index)
+            .map(|(page, _)| page)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "Page {page_index} of column {} was scheduled but not initialized; the scheduled ranges must be covered by the ranges passed to initialize",
+                    self.column_index
+                ))
+            })
     }
 
     fn try_pin_initialized(
@@ -397,8 +420,11 @@ impl SharedColumnPages {
         match requested_ranges {
             None => {
                 for idx in 0..self.pages.len() {
-                    if let Some(page) = self.upgrade_page(idx) {
+                    if let Some((page, data)) = self.upgrade_page_and_data(idx) {
                         pinned.push(page as Arc<dyn Any + Send + Sync>);
+                        if let Some(data) = data {
+                            pinned.push(data);
+                        }
                     } else {
                         pinned.truncate(start_len);
                         return false;
@@ -408,11 +434,14 @@ impl SharedColumnPages {
             }
             Some(ranges) => {
                 for (idx, _, _) in page_slices(&self.page_row_ends, ranges) {
-                    let Some(page) = self.upgrade_page(idx) else {
+                    let Some((page, data)) = self.upgrade_page_and_data(idx) else {
                         pinned.truncate(start_len);
                         return false;
                     };
                     pinned.push(page as Arc<dyn Any + Send + Sync>);
+                    if let Some(data) = data {
+                        pinned.push(data);
+                    }
                 }
                 true
             }
@@ -428,11 +457,14 @@ impl SharedColumnPages {
             None => (0..self.page_row_ends.len()).collect::<Vec<_>>(),
             Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges),
         };
-        let mut pinned = crate::decoder::PinnedPages::with_capacity(page_indices.len());
+        let mut pinned = crate::decoder::PinnedPages::with_capacity(page_indices.len() * 2);
         let mut all_ready = true;
         for &idx in &page_indices {
-            if let Some(page) = self.upgrade_page(idx) {
+            if let Some((page, data)) = self.upgrade_page_and_data(idx) {
                 pinned.push(page as Arc<dyn Any + Send + Sync>);
+                if let Some(data) = data {
+                    pinned.push(data);
+                }
             } else {
                 all_ready = false;
                 break;
@@ -446,8 +478,11 @@ impl SharedColumnPages {
         pinned.clear();
         let mut missing_indices = Vec::new();
         for &idx in &page_indices {
-            if let Some(page) = self.upgrade_page(idx) {
+            if let Some((page, data)) = self.upgrade_page_and_data(idx) {
                 pinned.push(page as Arc<dyn Any + Send + Sync>);
+                if let Some(data) = data {
+                    pinned.push(data);
+                }
             } else {
                 missing_indices.push(idx);
             }
@@ -482,14 +517,14 @@ impl SharedColumnPages {
         }
 
         let num_built = built_pages.len();
-        let mut page_cached_sizes = vec![0usize; num_built];
+        let mut loaded_data: Vec<Option<PinnedPageData>> = vec![None; num_built];
         let mut misses = find_cache_misses_in_slice(
             &mut built_pages,
             0..num_built,
             self.column_index,
             &self.target_data_type_tag,
             &self.cache,
-            Some(&mut page_cached_sizes),
+            Some(&mut loaded_data),
         )
         .await?;
         if self.page_source.cache_repetition_index
@@ -521,7 +556,10 @@ impl SharedColumnPages {
                         && let Ok(Some(cached)) =
                             load_cached_page(&self.cache, &miss.cache_key, page).await
                     {
-                        page_cached_sizes[miss.page_idx] = cached.data.deep_size_of();
+                        let any_data = cached.data.clone().as_arc_any();
+                        if any_data.downcast_ref::<NoCachedPageData>().is_none() {
+                            loaded_data[miss.page_idx] = Some(any_data);
+                        }
                     } else {
                         still_missing.push(miss);
                     }
@@ -532,7 +570,7 @@ impl SharedColumnPages {
         if !misses.is_empty() {
             let all_ranges = StructuralPrimitiveFieldScheduler::initialization_ranges(&misses);
             let buffers = read_page_initialization_buffers(context.io(), all_ranges).await?;
-            let miss_sizes = initialize_cache_misses_in_slice(
+            let miss_data = initialize_cache_misses_in_slice(
                 &mut built_pages,
                 misses,
                 buffers,
@@ -540,8 +578,8 @@ impl SharedColumnPages {
                 context.io(),
             )
             .await?;
-            for (slot_idx, size) in miss_sizes {
-                page_cached_sizes[slot_idx] = size;
+            for (slot_idx, data) in miss_data {
+                loaded_data[slot_idx] = data;
             }
         }
 
@@ -549,11 +587,18 @@ impl SharedColumnPages {
         #[cfg(test)]
         self.page_inits
             .fetch_add(built_pages.len() as u64, Ordering::Relaxed);
-        for (page, cached_size_bytes) in built_pages.into_iter().zip(page_cached_sizes) {
+        for (mut page, maybe_data) in built_pages.into_iter().zip(loaded_data) {
             let page_index = page.page_index;
+            if let Some(data) = maybe_data {
+                page.cached_data = Some(Arc::downgrade(&data));
+                pinned.push(data);
+            }
+            // Only charge the scheduler shell itself: heavy `CachedPageData` is
+            // owned and weighted once under `PageDataCacheKey`, and released as
+            // soon as `PageDataCacheKey` is evicted and active reads drop their
+            // `PinnedPages`.
             let deep_size_bytes = std::mem::size_of::<PageInfoAndScheduler>()
-                .saturating_add(page.scheduler.estimated_size_bytes())
-                .saturating_add(cached_size_bytes);
+                .saturating_add(page.scheduler.estimated_size_bytes());
             let arc = Arc::new(page);
             if cache_enabled && let Ok(page_index_u32) = u32::try_from(page_index) {
                 let cache_key = PooledPageSchedulerCacheKey {
@@ -585,9 +630,8 @@ impl SharedColumnPages {
 
     #[cfg(test)]
     fn live_page_count(&self) -> usize {
-        self.pages
-            .iter()
-            .filter(|slot| slot.read().unwrap().upgrade().is_some())
+        (0..self.pages.len())
+            .filter(|&idx| self.upgrade_page_and_data(idx).is_some())
             .count()
     }
 }
@@ -757,6 +801,10 @@ pub struct StructuralPrimitiveFieldScheduler {
     /// Shared lock-free per-page storage when constructed from a
     /// [`PageSchedulerPool`] for reusable scheduling across reads.
     shared_pages: Option<Arc<SharedColumnPages>>,
+    /// Strong handles keeping loaded `CachedPageData` (and pinned pooled pages
+    /// when invoked via the non-pinning `initialize()` path) alive for the
+    /// lifetime of this single-read scheduler.
+    retained_page_data: Vec<PinnedPageData>,
     column_index: u32,
     target_data_type_tag: Arc<str>,
 }
@@ -801,6 +849,7 @@ impl StructuralPrimitiveFieldScheduler {
             page_schedulers,
             page_source: None,
             shared_pages: None,
+            retained_page_data: Vec::new(),
             column_index: column_info.index,
             target_data_type_tag: format!("{:?}", target_field.data_type()).into(),
         })
@@ -831,6 +880,7 @@ impl StructuralPrimitiveFieldScheduler {
                 list_read_mode: None,
             }),
             shared_pages: None,
+            retained_page_data: Vec::new(),
         })
     }
 
@@ -857,6 +907,7 @@ impl StructuralPrimitiveFieldScheduler {
             page_schedulers: Vec::new(),
             page_source: None,
             shared_pages: Some(shared),
+            retained_page_data: Vec::new(),
             column_index,
             target_data_type_tag,
         })
@@ -912,6 +963,7 @@ impl StructuralPrimitiveFieldScheduler {
                     page_index,
                     row_range,
                     scheduler: Box::new(scheduler),
+                    cached_data: None,
                 },
             )
             .collect();
@@ -933,6 +985,7 @@ impl StructuralPrimitiveFieldScheduler {
             page_schedulers,
             page_source: None,
             shared_pages: None,
+            retained_page_data: Vec::new(),
             column_index,
             target_data_type_tag,
         }
@@ -1219,6 +1272,7 @@ impl StructuralPrimitiveFieldScheduler {
                 page_index,
                 row_range,
                 scheduler,
+                cached_data: None,
             });
         }
         let page_layout = page_info.encoding.as_structural();
@@ -1235,6 +1289,7 @@ impl StructuralPrimitiveFieldScheduler {
             page_index,
             row_range,
             scheduler,
+            cached_data: None,
         })
     }
 }
@@ -1453,7 +1508,7 @@ async fn find_cache_misses_in_slice(
     column_index: u32,
     target_data_type_tag: &Arc<str>,
     cache: &Arc<LanceCache>,
-    mut cached_sizes: Option<&mut [usize]>,
+    mut loaded_data: Option<&mut [Option<PinnedPageData>]>,
 ) -> Result<Vec<PageCacheMiss>> {
     // Serve cache hits in place; the rest are misses we must read.
     let mut misses = Vec::with_capacity(positions.len());
@@ -1478,8 +1533,11 @@ async fn find_cache_misses_in_slice(
         let cached = load_cached_page(cache, &cache_key, page).await;
         let can_prefetch = matches!(cached, Ok(None));
         if let Ok(Some(cached)) = cached {
-            if let Some(sizes) = cached_sizes.as_deref_mut() {
-                sizes[page_idx] = cached.data.deep_size_of();
+            if let Some(slots) = loaded_data.as_deref_mut() {
+                let any_data = cached.data.clone().as_arc_any();
+                if any_data.downcast_ref::<NoCachedPageData>().is_none() {
+                    slots[page_idx] = Some(any_data);
+                }
             }
             continue;
         }
@@ -1500,7 +1558,7 @@ async fn initialize_cache_misses_in_slice(
     buffers: Vec<Bytes>,
     cache: Arc<LanceCache>,
     io: &Arc<dyn EncodingsIo>,
-) -> Result<Vec<(usize, usize)>> {
+) -> Result<Vec<(usize, Option<PinnedPageData>)>> {
     let mut buffers = buffers.into_iter();
 
     // Initialize each missing page from its slice of the buffers, in file
@@ -1552,9 +1610,14 @@ async fn initialize_cache_misses_in_slice(
         page_inits.push_back(async move {
             let cached = scheduler.init_from_buffers(page_buffers, io).await?;
             scheduler.try_load(&cached)?;
-            let cached_size = cached.deep_size_of();
-            cache_initialized_page(cache, cache_key, cached).await;
-            Ok::<(usize, usize), Error>((page_idx, cached_size))
+            let any_data = cached.clone().as_arc_any();
+            let retained = if any_data.downcast_ref::<NoCachedPageData>().is_none() {
+                cache_initialized_page(cache, cache_key, cached).await;
+                Some(any_data)
+            } else {
+                None
+            };
+            Ok::<(usize, Option<PinnedPageData>), Error>((page_idx, retained))
         });
     }
     if buffers.next().is_some() {
@@ -1563,7 +1626,9 @@ async fn initialize_cache_misses_in_slice(
         ));
     }
 
-    page_inits.try_collect::<Vec<(usize, usize)>>().await
+    page_inits
+        .try_collect::<Vec<(usize, Option<PinnedPageData>)>>()
+        .await
 }
 
 impl StructuralPrimitiveFieldScheduler {
@@ -1585,7 +1650,8 @@ impl StructuralPrimitiveFieldScheduler {
         context: &SchedulerContext,
     ) -> Result<()> {
         if let Some(shared) = &self.shared_pages {
-            let _ = shared.initialize_and_pin(requested_ranges, context).await?;
+            let pinned = shared.initialize_and_pin(requested_ranges, context).await?;
+            self.retained_page_data.extend(pinned);
             return Ok(());
         }
         let cache = context.cache().clone();
@@ -1594,15 +1660,19 @@ impl StructuralPrimitiveFieldScheduler {
             Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges),
         };
         let positions = self.build_pages(&page_indices)?;
+        let mut loaded_data: Vec<Option<PinnedPageData>> = vec![None; self.page_schedulers.len()];
         let misses = find_cache_misses_in_slice(
             &mut self.page_schedulers,
             positions.into_iter(),
             self.column_index,
             &self.target_data_type_tag,
             &cache,
-            None,
+            Some(&mut loaded_data),
         )
         .await?;
+        for data in loaded_data.into_iter().flatten() {
+            self.retained_page_data.push(data);
+        }
 
         if misses.is_empty() {
             return Ok(());
@@ -1612,7 +1682,7 @@ impl StructuralPrimitiveFieldScheduler {
         // ranges coalesce into shared GETs instead of one request per page.
         let all_ranges = Self::initialization_ranges(&misses);
         let buffers = read_page_initialization_buffers(context.io(), all_ranges).await?;
-        initialize_cache_misses_in_slice(
+        let miss_data = initialize_cache_misses_in_slice(
             &mut self.page_schedulers,
             misses,
             buffers,
@@ -1620,6 +1690,11 @@ impl StructuralPrimitiveFieldScheduler {
             context.io(),
         )
         .await?;
+        for (_, data) in miss_data {
+            if let Some(data) = data {
+                self.retained_page_data.push(data);
+            }
+        }
         Ok(())
     }
 }
@@ -4566,6 +4641,7 @@ mod tests {
                 scheduler: Box::new(FakePageScheduler {
                     meta_range: (i * STRIDE)..(i * STRIDE + META_LEN),
                 }),
+                cached_data: None,
             })
             .collect();
         let mut scheduler = StructuralPrimitiveFieldScheduler::from_page_schedulers(
@@ -4647,6 +4723,7 @@ mod tests {
                 scheduler: Box::new(FakePageScheduler {
                     meta_range: 0..META_LEN,
                 }),
+                cached_data: None,
             }],
             9,
             Arc::from("test"),
@@ -4666,6 +4743,7 @@ mod tests {
                 scheduler: Box::new(FakePageScheduler {
                     meta_range: 0..META_LEN,
                 }),
+                cached_data: None,
             }],
             9,
             Arc::from("test"),
@@ -4687,6 +4765,7 @@ mod tests {
                     scheduler: Box::new(FakePageScheduler {
                         meta_range: STRIDE..(STRIDE + META_LEN),
                     }),
+                    cached_data: None,
                 },
                 PageInfoAndScheduler {
                     page_index: 1,
@@ -4694,6 +4773,7 @@ mod tests {
                     scheduler: Box::new(FakePageScheduler {
                         meta_range: 0..META_LEN,
                     }),
+                    cached_data: None,
                 },
             ],
             0,
@@ -4792,6 +4872,7 @@ mod tests {
                 page_index: 0,
                 row_range: 0..10,
                 scheduler: Box::new(SimpleAllNullScheduler::default()),
+                cached_data: None,
             }],
             3,
             Arc::from("test"),
@@ -5251,6 +5332,7 @@ mod tests {
                     scheduler: Box::new(FakeDataPage {
                         data_ranges: vec![(page * stride)..(page * stride + page_bytes)],
                     }),
+                    cached_data: None,
                 })
                 .collect();
             StructuralPrimitiveFieldScheduler::from_page_schedulers(pages, 0, Arc::from("test"))
@@ -5316,6 +5398,7 @@ mod tests {
                 scheduler: Box::new(FakeDataPage {
                     data_ranges: vec![0..shard, (2 * shard)..(3 * shard)],
                 }),
+                cached_data: None,
             }],
             0,
             Arc::from("test"),
@@ -5393,5 +5476,60 @@ mod tests {
             assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
             assert!(error.to_string().contains(expected_message));
         }
+    }
+
+    #[test]
+    fn cached_page_and_scheduler_deep_size_deduplicates_shared_arcs() {
+        use super::CachedPageScheduler;
+        use lance_core::deepsize::{Context, DeepSizeOf};
+        use std::any::Any;
+
+        #[derive(Debug)]
+        struct SizedData(Vec<u8>);
+
+        impl DeepSizeOf for SizedData {
+            fn deep_size_of_children(&self, ctx: &mut Context) -> usize {
+                self.0.deep_size_of_children(ctx)
+            }
+        }
+
+        impl CachedPageData for SizedData {
+            fn as_arc_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync + 'static> {
+                self
+            }
+        }
+
+        let shared_data: Arc<dyn CachedPageData> = Arc::new(SizedData(vec![1_u8; 32 * 1024]));
+        let page_a = CachedPage {
+            data: shared_data.clone(),
+        };
+        let page_b = CachedPage { data: shared_data };
+        let mut page_ctx = Context::new();
+        let first = page_a.deep_size_of_children(&mut page_ctx);
+        let second = page_b.deep_size_of_children(&mut page_ctx);
+        assert_eq!(first, std::mem::size_of::<SizedData>() + 32 * 1024);
+        assert_eq!(second, 0, "shared Arc<dyn CachedPageData> must deduplicate");
+
+        let shared_page = Arc::new(PageInfoAndScheduler {
+            page_index: 0,
+            row_range: 0..10,
+            scheduler: Box::new(SimpleAllNullScheduler::default()),
+            cached_data: None,
+        });
+        let sched_a = CachedPageScheduler {
+            page: shared_page.clone(),
+            deep_size_bytes: 512,
+        };
+        let sched_b = CachedPageScheduler {
+            page: shared_page,
+            deep_size_bytes: 512,
+        };
+        let mut sched_ctx = Context::new();
+        assert_eq!(sched_a.deep_size_of_children(&mut sched_ctx), 512);
+        assert_eq!(
+            sched_b.deep_size_of_children(&mut sched_ctx),
+            0,
+            "shared Arc<PageInfoAndScheduler> must deduplicate"
+        );
     }
 }
